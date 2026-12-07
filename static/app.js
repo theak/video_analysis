@@ -21,6 +21,7 @@ form.addEventListener("submit", async (e) => {
     return;
   }
   generateBtn.disabled = true;
+  if (file) generateBtn.setAttribute("aria-busy", "true");
   try {
     await submitJob(url, detailSelect.value, file);
     urlInput.value = "";
@@ -30,7 +31,13 @@ form.addEventListener("submit", async (e) => {
     formError.hidden = false;
   } finally {
     generateBtn.disabled = false;
+    generateBtn.removeAttribute("aria-busy");
   }
+});
+
+// Choosing a file starts the upload right away; no extra Generate click.
+fileInput.addEventListener("change", () => {
+  if (fileInput.files.length && !generateBtn.disabled) form.requestSubmit();
 });
 
 async function submitJob(url, detail, file) {
