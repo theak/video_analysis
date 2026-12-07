@@ -1,6 +1,7 @@
 import bisect
 import json
 import re
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from flask import (
     Flask,
@@ -29,7 +30,8 @@ def _fmt_mmss(t):
     return f"{t // 60:02d}:{t % 60:02d}"
 
 
-SENTENCE_END_RE = re.compile(r'[.!?]["\')\]]*$')
+# Latin and CJK sentence enders (Japanese/Chinese use full-width 。！？).
+SENTENCE_END_RE = re.compile(r'[.!?。！？]["\'”」』)）\]]*$')
 
 
 def _partition_transcript(jdir, frames):
@@ -75,6 +77,19 @@ def _partition_transcript(jdir, frames):
         parts[max(bisect.bisect_right(times, st) - 1, 0)].append(text)
     for f, texts in zip(frames, parts):
         f["transcript"] = " ".join(texts).strip()
+
+
+def _is_youtube(url):
+    host = (urlsplit(url).hostname or "").lower()
+    return host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com")
+
+
+def _youtube_at(url, t):
+    """The same YouTube URL, starting playback at t seconds."""
+    parts = urlsplit(url)
+    query = [(k, v) for k, v in parse_qsl(parts.query) if k != "t"]
+    query.append(("t", f"{int(t)}s"))
+    return urlunsplit(parts._replace(query=urlencode(query)))
 
 
 def _job_dir_or_404(jid):
@@ -172,11 +187,16 @@ def video(jid):
         })
     _partition_transcript(jdir, frames)
     meta = jobs.load_meta(jdir)
+    source_url = meta.get("url") or ""
+    if _is_youtube(source_url):
+        for f in frames:
+            f["source_link"] = _youtube_at(source_url, f["t"])
     return render_template(
         "report.html",
         job_id=jid,
         title=jobs.clean_title(data.get("title") or meta.get("title")) or "Video analysis",
         model=data.get("model") or "",
+        source_url=source_url,
         frames=frames,
         has_summaries=has_summaries,
         generating=(not has_summaries

@@ -4,7 +4,8 @@ Turn any video into structured report data: keyframes + concise LLM takeaways.
 
 Pipeline (each stage caches to the output dir, so reruns skip completed work):
   1. Extract audio                (ffmpeg)
-  2. Transcribe                   (OpenAI whisper-1, verbose_json; auto-chunks if >24MB)
+  2. Transcribe                   (OpenAI whisper-1, verbose_json; auto-chunks if >24MB;
+                                   drops low-confidence / looped hallucinated segments)
   3. Select keyframe timestamps   (ffmpeg scene detection + fixed-interval coverage floor)
   4. Extract one keyframe / ts    (ffmpeg; timestamp embedded in filename)
   5. Analyze each keyframe        (vision model; image + aligned transcript -> JSON bullets)
@@ -77,15 +78,67 @@ def extract_audio(video, out, force):
 CHUNK_SECONDS = 5400  # ~90 min at 32kbps mono ≈ 21MB, safely under the 25MB API limit
 
 
-def _transcribe_file(client, model, path):
+# Whisper invents text for silence/music, often in a wrong language or as
+# one short phrase looped for minutes. The API's verbose_json gives per-segment
+# confidence, so drop segments that are:
+#   - low-confidence: avg_logprob < -1.0 (Whisper's own "decode failed" cutoff;
+#     on a quiet Japanese vlog this caught pages of Greek/Cyrillic nonsense)
+#   - silence: no_speech_prob > 0.6 (Whisper's own no-speech cutoff)
+#   - repetition loops: compression_ratio > 2.4 within a segment, or the same
+#     text recurring as separate segments more than MAX_REPEATS times
+LOW_LOGPROB = -1.0
+NO_SPEECH_PROB = 0.6
+MAX_COMPRESSION_RATIO = 2.4
+MAX_REPEATS = 3
+
+
+def drop_reason(seg):
+    if (seg.get("avg_logprob") or 0) < LOW_LOGPROB:
+        return "low confidence"
+    if (seg.get("no_speech_prob") or 0) > NO_SPEECH_PROB:
+        return "no speech"
+    if (seg.get("compression_ratio") or 0) > MAX_COMPRESSION_RATIO:
+        return "repetitive"
+    return None
+
+
+def filter_segments(raw):
+    """Split Whisper segments into (kept, dropped). Segment dicts are the API's
+    (absolute start/end already applied); dropped ones carry a drop_reason."""
+    kept, dropped = [], []
+    counts = {}
+    for s in raw:
+        text = s["text"].strip()
+        seg = {"start": s["start"], "end": s["end"], "text": text}
+        key = re.sub(r"[\W_]+", "", text.lower())
+        counts[key] = counts.get(key, 0) + 1
+        reason = (drop_reason(s) or ("empty" if not key else None)
+                  or ("repeated" if counts[key] > MAX_REPEATS else None))
+        if reason:
+            dropped.append({**seg, "drop_reason": reason,
+                            **{k: s.get(k) for k in
+                               ("avg_logprob", "no_speech_prob", "compression_ratio")}})
+        else:
+            kept.append(seg)
+    # A text that loops is junk everywhere, including its first few copies.
+    looped = {k for k, n in counts.items() if n > MAX_REPEATS}
+    for seg in [x for x in kept if re.sub(r"[\W_]+", "", x["text"].lower()) in looped]:
+        kept.remove(seg)
+        dropped.append({**seg, "drop_reason": "repeated"})
+    dropped.sort(key=lambda x: x["start"])
+    return kept, dropped
+
+
+def _transcribe_file(client, model, path, language=None):
+    kw = {"language": language} if language else {}
     with open(path, "rb") as f:
         resp = client.audio.transcriptions.create(
-            model=model, file=f, response_format="verbose_json")
+            model=model, file=f, response_format="verbose_json", **kw)
     data = resp.model_dump() if hasattr(resp, "model_dump") else dict(resp)
     return data
 
 
-def transcribe(client, audio, out, model, force):
+def transcribe(client, audio, out, model, force, language=None):
     tpath = out / "transcript.json"
     if tpath.exists() and not force:
         print(f"[2/6] transcript cached -> {tpath.name}")
@@ -95,7 +148,7 @@ def transcribe(client, audio, out, model, force):
     n_chunks = max(1, math.ceil(dur / CHUNK_SECONDS))
     print(f"[2/6] transcribing with {model} ({n_chunks} chunk(s)) ...")
 
-    segments, full_text = [], []
+    raw, detected = [], None
     for i in range(n_chunks):
         offset = i * CHUNK_SECONDS
         if n_chunks == 1:
@@ -104,18 +157,22 @@ def transcribe(client, audio, out, model, force):
             chunk = out / f"_chunk_{i}.mp3"
             run(["ffmpeg", "-y", "-ss", str(offset), "-t", str(CHUNK_SECONDS),
                  "-i", str(audio), "-c", "copy", str(chunk)])
-        data = _transcribe_file(client, model, chunk)
-        full_text.append(data.get("text", ""))
+        data = _transcribe_file(client, model, chunk, language)
+        detected = detected or data.get("language")
         for s in (data.get("segments") or []):
-            segments.append({"start": s["start"] + offset,
-                             "end": s["end"] + offset,
-                             "text": s["text"].strip()})
+            raw.append({**s, "start": s["start"] + offset, "end": s["end"] + offset})
         if chunk != audio:
             chunk.unlink(missing_ok=True)
 
-    result = {"text": " ".join(full_text).strip(), "segments": segments}
+    segments, dropped = filter_segments(raw)
+    # Whisper reports the language as a lowercase English name ("japanese").
+    result = {"text": " ".join(s["text"] for s in segments).strip(),
+              "language": language or detected,
+              "segments": segments,
+              "dropped_segments": dropped}  # kept for debugging only
     tpath.write_text(json.dumps(result, indent=2))
-    print(f"      {len(segments)} segments")
+    print(f"      {len(segments)} segments, language={result['language']}"
+          + (f", dropped {len(dropped)} likely hallucinated" if dropped else ""))
     return result
 
 
@@ -198,7 +255,9 @@ def system_prompt(topic):
         'JSON: {"relevant": <true/false>, "title": "<short label of what this frame '
         'shows>", "bullets": ["<concise takeaway>", ...]} with 3-5 bullets. Set '
         '"relevant" to false (and "bullets" to []) if the frame and transcript at '
-        f"this moment show no content relevant to {subject}."
+        f"this moment show no content relevant to {subject}. The transcript "
+        "and any on-screen text may be in any language; always write the title "
+        "and bullets in English."
     )
 
 
@@ -254,7 +313,7 @@ def _parse_json(text):
 
 
 # --- Stage 6: write report data -------------------------------------------
-def build_report_json(entries, out, title, topic, model):
+def build_report_json(entries, out, title, topic, model, language=None):
     """Write report.json — the structured data the web app renders server-side.
 
     Every frame is included, even ones the model marked relevant=false;
@@ -267,6 +326,7 @@ def build_report_json(entries, out, title, topic, model):
         "title": title,
         "topic": topic,
         "model": model,
+        "language": language,
         "frames": [
             {
                 "t": e["t"],
@@ -295,6 +355,9 @@ def main():
     ap.add_argument("--model", default="gpt-5.6-terra",
                     help="vision model (default: gpt-5.6-terra)")
     ap.add_argument("--transcribe-model", default="whisper-1")
+    ap.add_argument("--language",
+                    help="spoken language as an ISO-639-1 code (e.g. ja, zh, es); "
+                         "default: let Whisper detect it")
     ap.add_argument("--scene-threshold", type=float, default=0.05,
                     help="ffmpeg scene sensitivity; lower = more frames (default 0.05)")
     ap.add_argument("--interval", type=int, default=75,
@@ -324,7 +387,8 @@ def main():
     client = make_client()
 
     audio = extract_audio(video, out, args.force)
-    transcript = transcribe(client, audio, out, args.transcribe_model, args.force)
+    transcript = transcribe(client, audio, out, args.transcribe_model, args.force,
+                            args.language)
     timestamps = select_timestamps(video, out, args.scene_threshold, args.interval,
                                    args.min_gap, args.max_frames, args.force)
     frames = extract_keyframes(video, timestamps, out, args.force)
@@ -358,7 +422,8 @@ def main():
         if skipped:
             print(f"      {skipped} frame(s) marked not relevant (hidden at render time)")
 
-    report = build_report_json(entries, out, title, args.topic, args.model)
+    report = build_report_json(entries, out, title, args.topic, args.model,
+                               transcript.get("language"))
     print(f"\nDone. Report data: {report} (rendered by the web app)")
 
 

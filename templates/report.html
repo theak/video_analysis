@@ -15,7 +15,7 @@
       <li>
         <hgroup>
           <h4>{{ title }}</h4>
-          <p>{{ frames|length }} keyframes · analyzed with {{ model }}</p>
+          <p>{{ frames|length }} keyframes · analyzed with {{ model }}{% if source_url %} · <a href="{{ source_url }}" target="_blank" rel="noopener noreferrer">Original video</a>{% endif %}</p>
         </hgroup>
       </li>
     </ul>
@@ -37,7 +37,9 @@
   <article class="frame">
     <button class="del" type="button" title="Delete card" aria-label="Delete card">&times;</button>
     <div class="thumb">
-      <div class="ts">{{ f.t_label }}</div>
+{% if f.source_link %}      <a class="ts" href="{{ f.source_link }}" target="_blank" rel="noopener noreferrer" title="Watch from {{ f.t_label }}">{{ f.t_label }}</a>
+{% else %}      <div class="ts">{{ f.t_label }}</div>
+{% endif %}
       <img src="/frame/{{ job_id }}/{{ f.image_name }}" alt="keyframe at {{ f.t_label }}" loading="lazy">
     </div>
     <div class="body">

@@ -207,9 +207,19 @@ def _pipeline_cmd(jdir: Path, meta: dict, video: Path, title: str,
     cmd = [sys.executable, "-u", str(PIPELINE), str(video),
            "--out", str(jdir), "--topic", title, "--title", title,
            *PRESETS[meta["detail"]]]
+    lang = whisper_language(meta.get("language"))
+    if lang:
+        cmd += ["--language", lang]
     if skip_analysis:
         cmd.append("--skip-analysis")
     return cmd
+
+
+def whisper_language(code) -> str | None:
+    """yt-dlp's language tag ("ja", "en-US", "zh-Hans") -> Whisper's ISO-639-1
+    code, or None (let Whisper detect it). YouTube often leaves it unset."""
+    base = str(code or "").split("-")[0].lower()
+    return base if re.fullmatch(r"[a-z]{2}", base) else None
 
 
 def _stage_parser(jdir: Path):
@@ -263,10 +273,11 @@ def run_job(jid: str) -> None:
                 info = json.loads(out.stdout)
                 info_path.write_text(json.dumps(
                     {"title": info.get("title"), "duration": info.get("duration"),
-                     "uploader": info.get("uploader")}))
+                     "uploader": info.get("uploader"),
+                     "language": info.get("language")}))
             info = json.loads(info_path.read_text())
             title = info.get("title") or meta["url"]
-            update(jdir, title=title)
+            meta = update(jdir, title=title, language=info.get("language"))
 
             # 2. Download video + thumbnail (yt-dlp resumes .part files itself).
             if not find_video(jdir):
